@@ -106,12 +106,12 @@ if __name__ == "__main__":
     output_file = sys.argv[2] if len(sys.argv) > 2 else "falco-results.sarif"
     repo_uri = sys.argv[3] if len(sys.argv) > 3 else ""
 
+    alerts = []
     try:
         with open(input_file) as f:
             alerts = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
-        print(f"ERROR: Could not read {input_file}")
-        sys.exit(0)
+        print(f"WARNING: Could not read {input_file} — generating empty SARIF")
 
     sarif = convert(alerts, repo_uri)
     with open(output_file, "w") as f:
