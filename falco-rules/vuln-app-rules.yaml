@@ -1,0 +1,80 @@
+- rule: App reads sensitive files
+  desc: detect the app reading shadow or credential files
+  condition: >
+    evt.type=openat and
+    fd.name startswith /etc/ and
+    (fd.name contains shadow or fd.name contains passwd or fd.name contains sudoers)
+    and proc.name contains python
+  output: >
+    Sensitive file read detected (user=%user.name
+    command=%proc.cmdline
+    file=%fd.name
+    container=%container.info)
+  priority: CRITICAL
+  tags: [vuln-app, sensitive-file]
+
+- rule: App writes to system cron
+  desc: detect writing to cron directories
+  condition: >
+    evt.type=openat and
+    fd.name startswith /etc/cron and
+    evt.is_open_write=true
+    and proc.name contains python
+  output: >
+    Unauthorized cron modification (user=%user.name
+    command=%proc.cmdline
+    file=%fd.name)
+  priority: CRITICAL
+  tags: [vuln-app, persistence]
+
+- rule: App spawns reverse shell
+  desc: detect outbound socket connect followed by shell
+  condition: >
+    evt.type=connect and
+    fd.type in (ipv4, ipv6) and
+    fd.sock family in (AF_INET, AF_INET6) and
+    not fd.sip in (rfc_private_addresses)
+  output: >
+    Outbound network connection (user=%user.name
+    command=%proc.cmdline
+    fd.name=%fd.name
+    container=%container.info)
+  priority: CRITICAL
+  tags: [vuln-app, network-exfil]
+
+- rule: App uses eval with user input
+  desc: detect python eval usage with network input
+  condition: >
+    evt.type=execve and
+    proc.name contains python
+    and proc.cmdline icontains eval
+  output: >
+    Possible code injection via eval (user=%user.name
+    command=%proc.cmdline)
+  priority: HIGH
+  tags: [vuln-app, code-injection]
+
+- rule: App reads sensitive credential file via API
+  desc: detect reading of sensitive files via path traversal
+  condition: >
+    evt.type=openat and
+    fd.name contains ../../ or fd.name contains ../
+    and proc.name contains python
+  output: >
+    Path traversal attempt (user=%user.name
+    command=%proc.cmdline
+    file=%fd.name)
+  priority: HIGH
+  tags: [vuln-app, path-traversal]
+
+- rule: App binds to all interfaces
+  desc: detect binding to 0.0.0.0 in production
+  condition: >
+    evt.type=bind and
+    fd.sip=0.0.0.0
+  output: >
+    Server listening on all interfaces (user=%user.name
+    command=%proc.cmdline
+    fd.name=%fd.name)
+  priority: WARNING
+  tags: [vuln-app, network]

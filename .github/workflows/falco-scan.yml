@@ -1,0 +1,151 @@
+name: Falco Runtime Security Scan
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+env:
+  FALCO_FAIL_ON: CRITICAL,HIGH
+  FALCO_RESULTS_FILE: falco-results.json
+
+jobs:
+  falco-scan:
+    runs-on: ubuntu-24.04
+    outputs:
+      scan_status: ${{ steps.analyze.outcome }}
+      alert_count: ${{ steps.analyze.outputs.alert_count }}
+      critical_count: ${{ steps.analyze.outputs.critical_count }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Falco
+        run: |
+          curl -fsSL https://falco.org/repo/falcosecurity-packages.asc | \
+            sudo gpg --dearmor -o /usr/share/keyrings/falco-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/falco-archive-keyring.gpg] \
+            https://download.falco.org/packages/deb stable main" | \
+            sudo tee /etc/apt/sources.list.d/falcosecurity.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq falco jq
+          falco --version
+
+      - name: Install app dependencies
+        run: |
+          pip install -r app/requirements.txt
+
+      - name: Run Falco scan against application
+        id: scan
+        run: |
+          bash scripts/run-tests.sh
+        timeout-minutes: 2
+        continue-on-error: true
+
+      - name: Convert results to SARIF
+        id: sarif
+        run: |
+          python3 scripts/convert-to-sarif.py \
+            "${{ env.FALCO_RESULTS_FILE }}" \
+            "falco-results.sarif" \
+            "${{ github.server_url }}/${{ github.repository }}"
+        continue-on-error: true
+
+      - name: Upload SARIF to GitHub Security dashboard
+        if: steps.sarif.outcome == 'success'
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: falco-results.sarif
+          category: falco-runtime-scan
+
+      - name: Analyze results and enforce gate
+        id: analyze
+        run: |
+          python3 scripts/analyze-results.py
+        env:
+          FALCO_FAIL_ON: ${{ env.FALCO_FAIL_ON }}
+          FALCO_RESULTS_FILE: ${{ env.FALCO_RESULTS_FILE }}
+
+      - name: Upload raw scan results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: falco-results
+          path: |
+            ${{ env.FALCO_RESULTS_FILE }}
+            falco-results.sarif
+
+  notify-slack:
+    needs: falco-scan
+    if: failure() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+    steps:
+      - name: Notify Slack via webhook
+        if: env.SLACK_WEBHOOK_URL != ''
+        uses: slackapi/slack-github-action@v2
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "Falco scan FAILED for ${{ github.repository }} on ${{ github.ref_name }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Falco Runtime Security Scan Failed*\n*Repo:* ${{ github.repository }}\n*Branch:* ${{ github.ref_name }}\n*Commit:* <${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}|`${{ github.sha }}`>\n*Run:* <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View workflow>"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    { "type": "mrkdwn", "text": "*Alert Count:* ${{ needs.falco-scan.outputs.alert_count || 'N/A' }}" },
+                    { "type": "mrkdwn", "text": "*Critical:* ${{ needs.falco-scan.outputs.critical_count || 'N/A' }}" }
+                  ]
+                }
+              ]
+            }
+
+  notify-email:
+    needs: falco-scan
+    if: failure() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      SECURITY_EMAIL: ${{ secrets.SECURITY_EMAIL }}
+    steps:
+      - name: Notify email
+        if: env.SECURITY_EMAIL != ''
+        uses: dawidd6/action-send-mail@v4
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT || '587' }}
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: |
+            [Falco] Security scan FAILED — ${{ github.repository }} (${{ github.ref_name }})
+          to: ${{ secrets.SECURITY_EMAIL }}
+          from: Falco CI <${{ secrets.SMTP_FROM || 'falco-ci@github.com' }}>
+          body: |
+            Falco Runtime Security Scan Failed
+
+            Repository: ${{ github.repository }}
+            Branch: ${{ github.ref_name }}
+            Commit: ${{ github.sha }}
+            Author: ${{ github.triggering_actor }}
+            Alert Count: ${{ needs.falco-scan.outputs.alert_count || 'N/A' }}
+            Critical: ${{ needs.falco-scan.outputs.critical_count || 'N/A' }}
+
+            View run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          secure: ${{ secrets.SMTP_SECURE || 'false' }}
+          priority: high
